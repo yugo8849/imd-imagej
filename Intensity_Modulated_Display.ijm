@@ -1,5 +1,10 @@
-// Intensity Modulated Display (IMD) Macro
-// Version 2.0.1
+// Intensity Modulated Display (IMD) Macro  -- LEGACY
+// Version 2.0.2
+//
+// NOTE: This macro is kept for users who need to edit the processing steps. It is no longer
+// developed: dR/R0, dF/F0, histogram matching / gain normalization and the other v3 features
+// exist only in the compiled plugin (Plugins > FRET > Intensity Modulated Display).
+//
 // Creates an intensity-modulated FRET ratio display normalized by donor (CFP) intensity.
 //
 // Input modes:
@@ -56,29 +61,21 @@ isMultiChannel = (inputMode == "Single multi-channel stack");
 // STEP 2: BUILD LUT LIST (all LUTs available in ImageJ)
 // ============================================================
 
-lutList = newArray();
-ijDir = getDirectory("imagej");
-lutDir = ijDir + "luts" + File.separator;
-if (File.exists(lutDir)) {
-    lutFiles = getFileList(lutDir);
-    for (i = 0; i < lutFiles.length; i++) {
-        if (endsWith(lutFiles[i], ".lut")) {
-            lutName = substring(lutFiles[i], 0, lengthOf(lutFiles[i])-4);
-            lutList = Array.concat(lutList, lutName);
-        }
-    }
-}
-builtInLuts = newArray("Grays", "Fire", "Ice", "Spectrum", "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow", "Red/Green",
-                       "physics", "Jet", "Thermal", "Rainbow RGB", "Red Hot", "Green Fire Blue", "16 colors", "5 ramps", "6 shades");
-lutOptions = Array.concat(builtInLuts, lutList);
-lutOptions = Array.sort(lutOptions);
+// LUTs actually installed (Image>Lookup Tables menu). The former hard-coded list contained
+// Fiji-only LUTs (physics, Jet, Thermal, ...) that do not exist in plain ImageJ.
+lutOptions = getList("LUTs");
+if (lutOptions.length == 0)
+    lutOptions = newArray("Fire", "Grays", "Ice", "Spectrum", "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow", "Red/Green");
 
 lutDefault = defaultLUT;
 lutFound = false;
 for (i = 0; i < lutOptions.length; i++) {
     if (lutOptions[i] == defaultLUT) lutFound = true;
 }
-if (!lutFound && lutOptions.length > 0) lutDefault = lutOptions[0];
+if (!lutFound) {
+    lutDefault = lutOptions[0];
+    for (i = 0; i < lutOptions.length; i++) if (lutOptions[i] == "Fire") lutDefault = "Fire";
+}
 
 // Background methods (labels must match Subtract Background Plus exactly)
 bgMethods = newArray("Sliding paraboloid (separable, fast)", "Rolling ball (full resolution)", "Morphological opening (flat disk)");

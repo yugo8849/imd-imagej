@@ -1,257 +1,185 @@
 # Intensity Modulated Display (IMD) for ImageJ/Fiji
 
-A macro for ImageJ/Fiji that creates intensity-modulated FRET ratio displays normalized by donor (CFP) intensity.
+An ImageJ/Fiji plugin that turns FRET, ratiometric or single-channel time-lapse data into
+**intensity-modulated displays**: the colour encodes the ratio (or its relative change),
+the brightness encodes the background-subtracted signal.
 
-## Overview
+Since v3.0 this plugin also contains the former **Normalized IMD** plugin (dR/R0, dF/F0).
 
-This macro converts FRET/CFP ratio images into color-coded displays with intensity modulation, making it easier to visualize both FRET activity and cell localization simultaneously.
+## Documentation / ドキュメント
 
-**Key Features:**
-- Two input modes: two separate images, or a single multi-channel stack (select channels)
-- Automatic FRET/CFP ratio calculation
-- Dynamic LUT (color map) selection from all available ImageJ LUTs
-- Test mode for rapid parameter optimization
-- Background subtraction via the Subtract Background Plus plugin (Sliding paraboloid, Rolling ball, or Morphological opening)
-- Batch processing mode
-- Automatic parameter saving and loading
-- Support for both stack and single images
+| | English | 日本語 |
+|---|---|---|
+| Quick start (1 page) | [QUICKSTART_en.md](docs/QUICKSTART_en.md) | [QUICKSTART_ja.md](docs/QUICKSTART_ja.md) |
+| Full manual | [MANUAL_en.md](docs/MANUAL_en.md) | [MANUAL_ja.md](docs/MANUAL_ja.md) |
 
-Available both as a compiled plugin (Plugins/FRET menu) and as an editable macro.
+## Display modes
+
+| Display | Colour | Brightness |
+|---|---|---|
+| **Ratio (R = FRET/CFP)** | `R = FRET / CFP` | CFP, FRET or (CFP+FRET)/2 |
+| **dR/R0** | `R / R0 - 1` | CFP, FRET or (CFP+FRET)/2 |
+| **dF/F0** | `F / F0 - 1` | F |
+
+All intensities are background-subtracted first when *Subtract background* is checked.
+`R0` / `F0` come from an ROI over pre-stimulus timepoints (recommended) or from fixed values.
+
+## Brightness normalization (new in v3.0)
+
+Sensors whose brightness changes strongly on stimulation are hard to show with IMD: before
+the stimulus the cells are too dark, afterwards they saturate. *Brightness normalization*
+keeps the brightness stable over time. **It only changes the brightness; the colour (ratio,
+dR/R0, dF/F0) is never modified.**
+
+| Method | What it does | Use when |
+|---|---|---|
+| **Histogram matching** | For every timepoint, the brightness distribution inside the matching region is mapped onto the distribution of the reference timepoints (quantile mapping). | The field of view is stable (same cells, similar cell area over time). |
+| **Gain only (match 99th percentile)** | Every timepoint is multiplied by one factor so that its 99th percentile matches the reference. Brightness stays linear within a frame. | Cells move, divide or spread so that the fraction of the image covered by cells changes; or when you want to state that brightness is only rescaled. |
+
+* **Match region**: *Whole image*, or *ROI* (the transform is computed from the ROI and
+  applied to the whole frame; values outside the ROI's range are extrapolated with the
+  gain at the end of the curve).
+* **Reference timepoints**: e.g. the pre-stimulus frames, or `1` to the last frame to use
+  all of them. *Intensity max/min* are then in units of the reference timepoints.
+* A z-stack at one timepoint is normalized as one volume (one transform per timepoint).
+
+Limitation of histogram matching: it assumes the composition of the matching region is
+stable. If the cell-covered fraction grows (e.g. from 20% to 40% of the image), pixels of
+unchanged cells are pushed toward background. Use an ROI over the cells of interest or
+*Gain only* in that case.
 
 ## Requirements
 
-- ImageJ 1.53c or later
-- Fiji (compatible)
-- Operating System: Windows, Mac, or Linux
-- [Subtract Background Plus](https://github.com/yugo8849/subtract-background-plus) plugin — required only when background subtraction is enabled
+- ImageJ 1.53c or later, or Fiji
+- [Subtract Background Plus](https://github.com/yugo8849/subtract-background-plus) — only
+  when *Subtract background* is used. If it is missing, the plugin now stops with an error
+  instead of silently skipping the background subtraction.
 
 ## Installation
 
-### Installation as Plugin (recommended)
+1. Download the latest `Intensity_Modulated_Display-x.y.z.jar` from [Releases](../../releases).
+2. Copy it to the `plugins/` folder of ImageJ/Fiji.
+3. Install [Subtract Background Plus](https://github.com/yugo8849/subtract-background-plus)
+   in the same folder if you subtract background.
+4. **If you used the stand-alone Normalized IMD plugin, delete `Normalized_IMD*.jar`** —
+   its menu entry is now provided by this plugin.
+5. Restart ImageJ/Fiji.
 
-1. Go to the [Releases](../../releases) page and download the latest `.jar` file.
-2. Copy to ImageJ's `plugins/` folder:
-   - Windows: `C:\Program Files\ImageJ\plugins\`
-   - Mac: `/Applications/ImageJ.app/plugins/` (right-click app, "Show Package Contents")
-   - Linux: `~/ImageJ/plugins/`
-3. Restart ImageJ
+Menu entries (both run this plugin):
 
-The plugin will appear in the **Plugins/FRET** menu.
+- **Plugins > FRET > Intensity Modulated Display**
+- **Plugins > FRET > Normalized IMD (dR/R0, dF/F0)** — same plugin, opens with dR/R0 selected
 
-If you plan to use background subtraction, also install the
-[Subtract Background Plus](https://github.com/yugo8849/subtract-background-plus) JAR
-in the same `plugins/` folder.
+## Quick start
 
-### Installation as Macro (if you need modification)
-
-1. Download `Intensity_Modulated_Display.ijm`
-2. Copy to ImageJ's `plugins/` folder:
-   - Windows: `C:\Program Files\ImageJ\plugins\`
-   - Mac: `/Applications/ImageJ.app/plugins/` (right-click app, "Show Package Contents")
-   - Linux: `~/ImageJ/plugins/`
-3. Restart ImageJ
-
-The macro will appear in the **Plugins** menu.
-
-## Quick Start
-
-### Basic Workflow
-
-1. Open your images in ImageJ (either two separate FRET/CFP images, or one multi-channel stack)
-2. Run **Plugins > FRET > Intensity Modulated Display**
-3. Choose the input mode:
-   - **Two separate images**: pick the FRET and CFP images
-   - **Single multi-channel stack**: pick the image and specify the acceptor (FRET) and donor (CFP) channel numbers
-4. Set parameters in the dialog
-5. For stacks, use **Test mode** to optimize parameters quickly
-6. Click **OK** to process
-
-### Example Parameters
-
-- Ratio max: 2 (adjust based on your FRET/CFP ratio range)
-- Ratio min: 1
-- Donor max: 6000 (adjust based on CFP intensity histogram)
-- Donor min: 100
-- LUT: physics (or choose from available LUTs)
-- Background subtraction: optional (radius 50-100 recommended)
-
-## Features
-
-### Input Modes
-
-**Two separate images** — Select FRET and CFP from independently opened images.
-
-**Single multi-channel stack** — Common for data where acceptor and donor are different
-channels of one hyperstack. Select the image and specify the acceptor (FRET) and donor
-(CFP) channel numbers; the plugin extracts the channels automatically, so no manual
-Split Channels step is needed.
-
-### LUT Selection
-
-Choose from all LUTs installed in ImageJ:
-- Built-in LUTs: physics, Fire, Jet, Spectrum, Thermal, and more
-- Custom LUTs: Any .lut files in ImageJ/luts/ folder are automatically detected
-
-**Adding Custom LUTs:**
-1. Place .lut files in `ImageJ/luts/` folder
-2. Restart ImageJ
-3. Custom LUTs will appear in the macro's LUT dropdown
-
-See [CUSTOM_LUT_GUIDE.md](CUSTOM_LUT_GUIDE.md) for details.
-
-### Test Mode
-
-For stack images, Test mode processes only the first frame, allowing rapid parameter adjustment without processing the entire stack.
-
-**Recommended Workflow:**
-1. Enable Test mode
-2. Adjust parameters and run multiple times
-3. Save parameters when satisfied
-4. Disable Test mode and process full stack
-
-### Background Subtraction
-
-Optional background subtraction via the **Subtract Background Plus** plugin. Choose the method:
-- **Sliding paraboloid (separable, fast)** — default
-- **Rolling ball (full resolution)**
-- **Morphological opening (flat disk)**
-
-Adjustable radius (recommended: larger than cell diameter, typically 50-100) and smoothing
-sigma. Applied to both FRET and CFP images, across all slices of a stack, before ratio calculation.
-Requires the [Subtract Background Plus](https://github.com/yugo8849/subtract-background-plus) plugin.
-
-### Batch Mode
-
-Hides intermediate images during processing for cleaner interface and faster performance.
-
-### Parameter Persistence
-
-Parameters are automatically saved to `IMD_parameters.txt` in the ImageJ directory and loaded on next run.
+1. Open the data: two images (FRET, CFP), one multi-channel stack, or (dF/F0) one image.
+2. Run **Plugins > FRET > Intensity Modulated Display**.
+3. First dialog: *Display*, *Ratio input*, *Baseline (R0/F0)*, *Brightness normalization*,
+   *Match region*.
+4. Second dialog: images/channels, background, colour range, LUT, brightness range, reference
+   timepoints.
+5. For an ROI baseline or ROI matching, draw an area ROI on the input image before running, or
+   when prompted. With both ROI options and no ROI drawn beforehand, you are asked twice; the
+   second prompt starts from the first ROI so you can just click OK to reuse it.
+6. Use **Test mode** with a **Test timepoint** (e.g. a post-stimulus frame) to tune the
+   ranges quickly. Baseline and reference timepoints are still used in test mode, so the
+   test frame looks exactly like the same frame in the full run.
 
 ## Parameters
 
-### Ratio Range
-- **Ratio max/min**: Display range for FRET/CFP ratio
-- Check ratio image histogram to determine appropriate range
+### Input
+- **FRET image / CFP image** (two images), or **Multi-channel image** with **Acceptor/Donor channel**
+- **Image (F)** and **F channel** (dF/F0; the channel is used only for multi-channel images)
 
-### Donor Intensity Range
-- **Donor max/min**: Normalization range for CFP intensity
-- Check CFP histogram (Analyze > Histogram) to determine range
+### Baseline (dR/R0, dF/F0)
+- **ROI (pre-stimulus mean)**: per-timepoint ratio of ROI means (dR/R0) or ROI mean (dF/F0) on
+  the background-subtracted data, averaged over the baseline timepoints.
+- **Fixed value**: raw `FRET0`/`CFP0` or `F0` (ROI means measured *before* background
+  subtraction). A scalar background — the mean of the Subtract Background Plus "Create
+  background" image over the baseline timepoints — is subtracted.
 
-### Display Options
-- **LUT**: Color map for ratio display
-- Choose from all available ImageJ LUTs
+### Background
+- **Subtract background**, **BG method** (Sliding paraboloid / Rolling ball / Morphological
+  opening), **BG radius**, **BG smoothing sigma** — passed to Subtract Background Plus and
+  applied to all slices.
 
-### Processing Options
-- **Test mode**: Process first frame only (stack images)
-- **Background subtraction**: Apply Subtract Background Plus
-- **BG method**: Sliding paraboloid / Rolling ball / Morphological opening
-- **BG radius / smoothing sigma**: Background subtraction parameters
-- **Save parameters**: Save settings to file
-- **Batch mode**: Hide intermediate images
+### Colour
+- **Ratio max/min** (Ratio) or **Delta max/min** (dR/R0, dF/F0)
+- **LUT**: any LUT in *Image > Lookup Tables* (built-in and the `luts/` folder)
+
+### Brightness
+- **Brightness source** (ratio modes): CFP, FRET, or their average
+- **Intensity max/min**: brightness display range
+- **Donor threshold** (ratio modes): pixels whose background-subtracted CFP is not above this
+  value are drawn black. Pixels with CFP ≤ 0 are always black. When the brightness source is
+  FRET or the average, set this to about the CFP background noise level; otherwise dim-CFP
+  pixels can show the maximum colour.
+- **Reference first/last timepoint** (with brightness normalization)
+
+### Options
+- **Test mode** / **Test timepoint**, **Multi-threaded processing**, **Save parameters**
 
 ## Output
 
-Output image is named: `IMD-Rmax[X]-Rmin[Y]-Dmax[Z]-Dmin[W]-[LUT].tif`
+An RGB image (hyperstack dimensions Z/T are preserved):
 
-The image is an RGB color image combining:
-- Ratio values mapped to the selected LUT
-- Intensity modulated by CFP (donor) brightness
+- Ratio: `IMD-Rmax<x>-Rmin<y>-Dmax<z>-Dmin<w>-<LUT>`
+- dR/R0, dF/F0: `NIMD-dRR0-max<x>-min<y>-<LUT>` / `NIMD-dFF0-...`
+- suffix `-HM` (histogram matching) or `-GAIN` (gain only), and `-test-t<n>` in test mode
 
-## Documentation
+All parameters (including R0/F0 and the normalization settings) are stored in the image's
+Info (*Image > Show Info...*).
 
-- **QUICKSTART.md** - 5-minute getting started guide
-- **USER_GUIDE.md** - Detailed usage instructions
-- **CUSTOM_LUT_GUIDE.md** - Guide for adding custom LUTs
-- **TROUBLESHOOTING.md** - Common issues and solutions
-- **INSTALLATION.md** - Complete installation instructions
-- **CHANGELOG.md** - Version history
+## Parameter storage
 
-## Scientific Background
+Settings are stored per user in ImageJ's preferences (`IJ_Prefs.txt`, keys `imd.*`). The
+old `IMD_parameters.txt` / `NIMD_parameters.txt` in the ImageJ folder are imported once.
 
-This macro implements intensity-modulated display for FRET imaging:
-- FRET/CFP ratio values are pseudocolored using the selected LUT
-- Brightness is normalized by CFP (donor) intensity
-- Result shows both FRET activity (color) and localization (brightness)
+## Macro recording
 
-## Troubleshooting
+The plugin is fully recordable (*Plugins > Macros > Record...*). Example:
 
-### Macro not appearing in menu
-- Restart ImageJ
-- Verify file is in `plugins/` folder
-- Check file has .ijm extension
-
-### Dark or bright results
-- Adjust Donor max/min based on CFP histogram
-- Use Test mode to optimize quickly
-
-### LUT not appearing
-- Verify .lut file is in `ImageJ/luts/` folder
-- File size should be 768 bytes
-- Restart ImageJ after adding LUTs
-
-See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for more solutions.
-
-## Version History
-
-### v2.0.1 (2026-06-24)
-- Added single multi-channel stack input mode (select acceptor/donor channels)
-- Background subtraction now uses the Subtract Background Plus plugin (Sliding paraboloid, Rolling ball, or Morphological opening)
-- Fixed: background subtraction now applies to all slices of a stack
-- Added background smoothing sigma parameter; channel numbers persisted
-
-### v1.1.0 (2025-12-02)
-- Added dynamic LUT selection from all available ImageJ LUTs
-- Added support for custom LUTs
-- Improved RGB color output consistency
-- LUT name included in output filename
-
-### v1.0.0 (2025-11-06)
-- Initial release
-- Dialog-based image selection
-- Test mode implementation
-- Background subtraction
-- Parameter persistence
-
-See [CHANGELOG.md](CHANGELOG.md) for complete history.
-
-## Contributing
-
-Bug reports, feature requests, and pull requests are welcome.
-
-### Development
-
-```bash
-git clone https://github.com/yugo8849/imd-imagej.git
-cd imd-imagej
+```
+run("Intensity Modulated Display",
+    "display=[Ratio (R = FRET/CFP)] ratio_input=[Two separate images] baseline=[ROI (pre-stimulus mean)] "
+  + "brightness=[Histogram matching] match=[Whole image] fret=FRET cfp=CFP subtract "
+  + "bg_method=[Sliding paraboloid (separable, fast)] bg_radius=50 bg_smoothing=2 "
+  + "ratio_max=2 ratio_min=1 lut=Fire brightness_source=[CFP (Donor)] intensity_max=4000 intensity_min=100 "
+  + "donor_threshold=0 reference_first=1 reference_last=5 test_timepoint=1 multi-threaded save");
 ```
 
-Edit the macro in ImageJ's Script Editor or any text editor.
+Macros recorded with v2.x or with Normalized IMD 1.x must be re-recorded (the option keys
+changed in v3.0).
+
+## Legacy macro version
+
+`Intensity_Modulated_Display.ijm` is kept for users who want to edit the processing steps. It
+is no longer developed and does not include dR/R0, dF/F0 or brightness normalization.
+
+## Scientific background
+
+- The ratio / relative change is pseudocoloured with the selected LUT.
+- The brightness is the (optionally normalized) background-subtracted intensity.
+- The result shows activity (colour) and localization/expression (brightness) together.
+
+## Building
+
+```bash
+mvn clean package        # target/Intensity_Modulated_Display-3.0.0.jar
+```
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+MIT License — see [LICENSE](LICENSE).
 
 ## Citation
 
-If you use this macro in your research, please cite:
-
 ```
-Intensity Modulated Display (IMD) for ImageJ (2025)
+Intensity Modulated Display (IMD) for ImageJ
 GitHub: https://github.com/yugo8849/imd-imagej
 ```
 
-## Support
-
-- Issues: https://github.com/yugo8849/imd-imagej/issues
-- Discussions: https://github.com/yugo8849/imd-imagej/discussions
-
 ## Acknowledgments
 
-- Developed with assistance from Claude (Anthropic)
 - Based on the original IMD macro concept (Dr. Yohei Kondo)
-- Thanks to all users and contributors
-
----
-
-**Version 2.0.1 - June 2026**
+- Developed with assistance from Claude (Anthropic)

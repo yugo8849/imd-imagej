@@ -1,690 +1,882 @@
 package com.fret.imd;
 
-import ij.*;
-import ij.gui.*;
-import ij.plugin.*;
-import ij.process.*;
-import java.io.*;
-import java.util.*;
-import java.util.concurrent.*;
+import ij.IJ;
+import ij.ImagePlus;
+import ij.ImageStack;
+import ij.WindowManager;
+import ij.gui.GenericDialog;
+import ij.gui.Roi;
+import ij.gui.WaitForUserDialog;
+import ij.plugin.PlugIn;
+import ij.process.ByteProcessor;
+import ij.process.ColorProcessor;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.TreeSet;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Intensity Modulated Display (IMD) Plugin
- * 
- * High-performance FRET ratio visualization with intensity modulation.
- * 
- * New in v2.0:
- * - Single multi-channel stack input mode: select acceptor/donor channels
- *   from one hyperstack instead of two separate images
- * - Background subtraction via the "Subtract Background Plus" plugin
- *   (Sliding paraboloid / Rolling ball / Morphological opening), applied
- *   to all slices of a stack
- * 
- * Bug fixes in v1.1:
- * - Ratio calculation now uses 32-bit float (was integer division)
- * - Mask uses background-subtracted image (was using original)
- * - Mask source selectable: CFP, FRET, or Average
- * - LUT selection fixed
- * 
- * @author Converted and optimized from ImageJ macro
- * @version 2.0.1
+ * Intensity Modulated Display (IMD) for FRET / ratiometric / single-channel imaging.
+ *
+ * <p>Display modes:</p>
+ * <ul>
+ *   <li><b>Ratio</b>: colour = FRET/CFP</li>
+ *   <li><b>dR/R0</b>: colour = (FRET/CFP)/R0 - 1</li>
+ *   <li><b>dF/F0</b>: colour = F/F0 - 1</li>
+ * </ul>
+ * Brightness is a background-subtracted intensity (CFP, FRET, their average, or F). It can
+ * optionally be histogram-matched across timepoints, so that sensors whose brightness
+ * changes strongly on stimulation stay visible without saturating.
+ *
+ * <p>v3.0 merges the former "Normalized IMD" plugin (dR/R0, dF/F0) into this plugin. The
+ * menu entry "Normalized IMD (dR/R0, dF/F0)" runs this class with the dR/R0 mode
+ * preselected.</p>
+ *
+ * @version 3.0.0
  */
 public class Intensity_Modulated_Display implements PlugIn {
-    
-    // Parameters (static to persist between runs)
-    private static double rmax = 3.0;
-    private static double rmin = -1.0;
-    private static double dmax = 6000.0;
-    private static double dmin = 0.0;
-    private static double rollingBallRadius = 50.0;
-    private static double bgSmoothing = 2.0;          // New: Subtract Background Plus pre-smoothing sigma
-    private static String bgMethod = "Sliding paraboloid (separable, fast)";  // New: BG method
-    private static String lutChoice = "physics";
-    private static boolean testMode = false;
-    private static boolean subtractBG = false;
-    private static boolean saveParams = true;
-    private static boolean useMultiThread = true;
-    private static String maskSource = "CFP (Donor)";  // New: mask source selection
 
-    // Input mode (New: support a single multi-channel stack)
-    private static boolean isMultiChannel = false;
-    private static int acceptorChannel = 1;
-    private static int donorChannel = 2;
+    static final String VERSION = "3.0.0";
+    private static final String TITLE = "IMD";
 
-    // Mask source options
-    private static final String[] MASK_SOURCES = {"CFP (Donor)", "FRET", "Average (CFP+FRET)/2"};
+    /** Session settings, loaded from IJ_Prefs.txt on first use. */
+    private static ImdSettings S;
 
-    // Background subtraction methods (labels must match Subtract Background Plus exactly)
-    private static final String[] BG_METHODS = {
-        "Sliding paraboloid (separable, fast)",
-        "Rolling ball (full resolution)",
-        "Morphological opening (flat disk)"
-    };
+    // ---- Resolved inputs ----
+    private ImagePlus srcA;        // FRET (ratio modes) or F (dF/F0)
+    private ImagePlus srcB;        // CFP (ratio modes) or null
+    private ImagePlus roiSource;   // image the user draws ROIs on
+    private String inputDescription;
 
-    private int fretIndex = 0;
-    private int cfpIndex = 1;
-    private int multiIndex = 0;
-    
-    // LUT cache
-    private byte[] lutReds = new byte[256];
-    private byte[] lutGreens = new byte[256];
-    private byte[] lutBlues = new byte[256];
-    
+    // ---- Timepoint structure of the inputs ----
+    private int nZ, nT;
+    private boolean zAsTime;       // plain stack without a T axis: slices treated as timepoints
+
+    // ---- Dialog selections ----
+    private int idxA, idxB;
+
     @Override
     public void run(String arg) {
-        // Select input mode first (New)
-        if (!selectInputMode()) return;
+        if (S == null) {
+            S = new ImdSettings();
+            S.load();
+        }
 
-        // Check for open images
-        int[] imageIDs = WindowManager.getIDList();
-        int minImages = isMultiChannel ? 1 : 2;
-        if (imageIDs == null || imageIDs.length < minImages) {
-            if (isMultiChannel) {
-                IJ.error("IMD Error", "Please open a multi-channel stack.");
-            } else {
-                IJ.error("IMD Error", "Please open at least 2 images (FRET and CFP).");
-            }
+        if (!showModeDialog("normalized".equals(arg))) return;
+
+        int[] ids = WindowManager.getIDList();
+        int needed = (S.usesTwoChannels() && !S.isMultiChannelInput()) ? 2 : 1;
+        if (ids == null || ids.length < needed) {
+            IJ.error(TITLE, needed == 2
+                ? "Please open at least 2 images (FRET and CFP)."
+                : "Please open an image first.");
             return;
         }
+        String[] titles = new String[ids.length];
+        for (int i = 0; i < ids.length; i++) titles[i] = WindowManager.getImage(ids[i]).getTitle();
 
-        // Get image titles
-        String[] imageTitles = new String[imageIDs.length];
-        for (int i = 0; i < imageIDs.length; i++) {
-            imageTitles[i] = WindowManager.getImage(imageIDs[i]).getTitle();
-        }
+        String[] luts = LutUtil.list();
+        if (!showMainDialog(titles, luts)) return;
 
-        // Load saved parameters
-        loadParameters();
-
-        // Show dialog
-        if (!showDialog(imageTitles)) return;
-
-        // Get selected images (New: branch by input mode)
-        ImagePlus fretImp, cfpImp;
-        boolean extractedChannels = false;
-
-        if (isMultiChannel) {
-            ImagePlus multiImp = WindowManager.getImage(imageIDs[multiIndex]);
-            int channels = multiImp.getNChannels();
-            if (channels < 2) {
-                IJ.error("IMD Error", "Selected image has only " + channels + " channel(s). Need at least 2.");
-                return;
-            }
-            if (acceptorChannel < 1 || acceptorChannel > channels || donorChannel < 1 || donorChannel > channels) {
-                IJ.error("IMD Error", "Channel numbers must be between 1 and " + channels + ".");
-                return;
-            }
-            if (acceptorChannel == donorChannel) {
-                IJ.error("IMD Error", "Acceptor and Donor channels must be different.");
-                return;
-            }
-            fretImp = extractChannel(multiImp, acceptorChannel);
-            cfpImp = extractChannel(multiImp, donorChannel);
-            extractedChannels = true;
-        } else {
-            fretImp = WindowManager.getImage(imageIDs[fretIndex]);
-            cfpImp = WindowManager.getImage(imageIDs[cfpIndex]);
-
-            // Validation
-            if (fretImp == cfpImp) {
-                IJ.error("IMD Error", "Please select different images for FRET and CFP.");
-                return;
-            }
-        }
-
-        if (fretImp.getStackSize() != cfpImp.getStackSize()) {
-            IJ.error("IMD Error", "FRET and CFP must have the same number of slices.");
-            if (extractedChannels) { fretImp.close(); cfpImp.close(); }
+        // ---- Checks that must pass before anything is processed ----
+        if (S.subtractBG && !BackgroundSubtraction.isAvailable()) {
+            IJ.error(TITLE, BackgroundSubtraction.missingMessage());
             return;
         }
-
-        // Save parameters
-        if (saveParams) saveParameters();
-
-        // Process
-        long startTime = System.currentTimeMillis();
-        ImagePlus result = processIMD(fretImp, cfpImp);
-        long elapsed = System.currentTimeMillis() - startTime;
-
-        // Clean up extracted channel images (New)
-        if (extractedChannels) {
-            fretImp.close();
-            cfpImp.close();
+        byte[][] lut = LutUtil.load(S.lut);
+        if (lut == null) {
+            IJ.error(TITLE, "Could not load the LUT \"" + S.lut + "\". Nothing was processed.");
+            return;
         }
+        if (!resolveInputs(ids)) return;
+        resolveTimepoints();
+        clampFrameRanges();
 
-        if (result != null) {
-            result.show();
-            IJ.log("=== IMD Complete ===");
-            IJ.log("Processing time: " + elapsed + " ms");
-            IJ.log("Output: " + result.getTitle());
-            if (testMode && fretImp.getStackSize() > 1) {
-                IJ.log("*** TEST MODE: Only first frame processed ***");
+        // ---- ROIs ----
+        Roi baselineRoi = null, matchRoi = null;
+        if (S.usesRoiBaseline() || S.usesRoiMatching()) {
+            Roi existing = areaRoi(roiSource);
+            if (S.usesRoiBaseline()) {
+                baselineRoi = existing != null ? existing
+                    : promptRoi(roiSource, "the baseline (R0/F0)",
+                        "Draw an area ROI over the baseline (pre-stimulus) region.\n"
+                        + "Timepoints " + S.baselineFirst + "-" + S.baselineLast + " will be averaged.", null);
+                if (baselineRoi == null) return;
             }
-        }
-    }
-
-    /**
-     * Select input mode: two separate images, or a single multi-channel stack. (New)
-     */
-    private boolean selectInputMode() {
-        GenericDialog gd = new GenericDialog("IMD - Input Mode");
-        gd.addMessage("How are your FRET (acceptor) and donor data arranged?");
-        String[] modes = {"Two separate images", "Single multi-channel stack"};
-        gd.addChoice("Input mode:", modes, isMultiChannel ? modes[1] : modes[0]);
-        gd.showDialog();
-        if (gd.wasCanceled()) return false;
-        isMultiChannel = gd.getNextChoice().equals("Single multi-channel stack");
-        return true;
-    }
-
-    /**
-     * Extract a single channel (all Z and T) from a multi-channel image. (New)
-     */
-    private ImagePlus extractChannel(ImagePlus imp, int channel) {
-        int nSlices = imp.getNSlices();
-        int nFrames = imp.getNFrames();
-        return new Duplicator().run(imp, channel, channel, 1, nSlices, 1, nFrames);
-    }
-    
-    /**
-     * Show parameter dialog
-     */
-    private boolean showDialog(String[] imageTitles) {
-        // Get available LUTs
-        String[] lutOptions = getAvailableLUTs();
-        
-        // Find default LUT index
-        int lutIndex = 0;
-        for (int i = 0; i < lutOptions.length; i++) {
-            if (lutOptions[i].equals(lutChoice)) {
-                lutIndex = i;
-                break;
-            }
-        }
-        
-        // Find mask source index
-        int maskIndex = 0;
-        for (int i = 0; i < MASK_SOURCES.length; i++) {
-            if (MASK_SOURCES[i].equals(maskSource)) {
-                maskIndex = i;
-                break;
+            if (S.usesRoiMatching()) {
+                if (existing != null) {
+                    matchRoi = existing;
+                } else if (baselineRoi != null && IJ.isMacro()) {
+                    matchRoi = baselineRoi;
+                } else {
+                    matchRoi = promptRoi(roiSource, "histogram matching",
+                        "Draw an area ROI whose brightness distribution should be kept\n"
+                        + "constant over time (it is mapped to timepoints "
+                        + S.referenceFirst + "-" + S.referenceLast + ").\n"
+                        + (baselineRoi != null ? "Click OK without changes to reuse the baseline ROI." : ""),
+                        baselineRoi);
+                }
+                if (matchRoi == null) return;
             }
         }
 
-        // Find BG method index (New)
-        int bgMethodIndex = 0;
-        for (int i = 0; i < BG_METHODS.length; i++) {
-            if (BG_METHODS[i].equals(bgMethod)) {
-                bgMethodIndex = i;
-                break;
-            }
+        if (S.saveParams) S.save();
+
+        long t0 = System.currentTimeMillis();
+        ImagePlus result;
+        try {
+            result = process(lut, baselineRoi, matchRoi);
+        } catch (IllegalStateException e) {
+            IJ.error(TITLE, e.getMessage());
+            return;
         }
-        
-        GenericDialog gd = new GenericDialog("IMD - Intensity Modulated Display v2.0.1");
-        
-        gd.addMessage("=== Image Selection ===");
-        if (isMultiChannel) {
-            gd.addChoice("Multi-channel image:", imageTitles, imageTitles[0]);
-            gd.addNumericField("Acceptor (FRET) channel:", acceptorChannel, 0);
-            gd.addNumericField("Donor (CFP) channel:", donorChannel, 0);
-        } else {
-            gd.addChoice("FRET image:", imageTitles, imageTitles[0]);
-            gd.addChoice("CFP (Donor) image:", imageTitles, imageTitles[Math.min(1, imageTitles.length-1)]);
-        }
-        
-        gd.addMessage("=== Ratio Range ===");
-        gd.addNumericField("Ratio max:", rmax, 2);
-        gd.addNumericField("Ratio min:", rmin, 2);
-        
-        gd.addMessage("=== Intensity Mask Settings ===");
-        gd.addNumericField("Intensity max:", dmax, 0);
-        gd.addNumericField("Intensity min:", dmin, 0);
-        gd.addChoice("Mask source:", MASK_SOURCES, MASK_SOURCES[maskIndex]);
-        
-        gd.addMessage("=== Display Options ===");
-        gd.addChoice("LUT:", lutOptions, lutOptions[lutIndex]);
-        
-        gd.addMessage("=== Processing Options ===");
-        gd.addCheckbox("Test mode (first frame only)", testMode);
-        gd.addCheckbox("Subtract background (Subtract Background Plus)", subtractBG);
-        gd.addChoice("BG method:", BG_METHODS, BG_METHODS[bgMethodIndex]);
-        gd.addNumericField("BG radius (pixels):", rollingBallRadius, 0);
-        gd.addNumericField("BG smoothing sigma (px):", bgSmoothing, 1);
-        gd.addCheckbox("Multi-threaded processing", useMultiThread);
-        gd.addCheckbox("Save parameters", saveParams);
-        
-        gd.showDialog();
-        
-        if (gd.wasCanceled()) return false;
-        
-        // Get values (branch by input mode)
-        if (isMultiChannel) {
-            multiIndex = gd.getNextChoiceIndex();
-            acceptorChannel = (int) gd.getNextNumber();
-            donorChannel = (int) gd.getNextNumber();
-        } else {
-            fretIndex = gd.getNextChoiceIndex();
-            cfpIndex = gd.getNextChoiceIndex();
-        }
-        rmax = gd.getNextNumber();
-        rmin = gd.getNextNumber();
-        dmax = gd.getNextNumber();
-        dmin = gd.getNextNumber();
-        maskSource = gd.getNextChoice();
-        lutChoice = gd.getNextChoice();
-        testMode = gd.getNextBoolean();
-        subtractBG = gd.getNextBoolean();
-        bgMethod = gd.getNextChoice();
-        rollingBallRadius = gd.getNextNumber();
-        bgSmoothing = gd.getNextNumber();
-        useMultiThread = gd.getNextBoolean();
-        saveParams = gd.getNextBoolean();
-        
-        return true;
-    }
-    
-    /**
-     * Main IMD processing - optimized version with bug fixes
-     */
-    private ImagePlus processIMD(ImagePlus fretOrig, ImagePlus cfpOrig) {
-        IJ.log("\n=== IMD Processing Started ===");
-        IJ.log("FRET: " + fretOrig.getTitle() + ", CFP: " + cfpOrig.getTitle());
-        IJ.log("Ratio range: " + rmin + " to " + rmax);
-        IJ.log("Intensity range: " + dmin + " to " + dmax);
-        IJ.log("Mask source: " + maskSource);
-        IJ.log("LUT: " + lutChoice);
-        
-        int width = fretOrig.getWidth();
-        int height = fretOrig.getHeight();
-        int nSlices = fretOrig.getStackSize();
-        boolean isStack = nSlices > 1;
-        
-        // Duplicate for processing
-        ImagePlus fretImp, cfpImp;
-        if (testMode && isStack) {
-            IJ.log("*** TEST MODE: first frame only ***");
-            fretImp = new Duplicator().run(fretOrig, 1, 1, 1, 1, 1, 1);
-            cfpImp = new Duplicator().run(cfpOrig, 1, 1, 1, 1, 1, 1);
-            nSlices = 1;
-        } else {
-            fretImp = new Duplicator().run(fretOrig);
-            cfpImp = new Duplicator().run(cfpOrig);
-        }
-        
-        // Background subtraction (use IJ.run for native speed)
-        // Important: Do this BEFORE extracting pixel data for mask
-        // Uses the "Subtract Background Plus" plugin. The command name has NO "..."
-        // suffix. For stacks, the " stack" option must be appended so that
-        // IJ.setupDialog enables DOES_STACKS and every slice is processed
-        // (PARALLELIZE_STACKS alone only parallelizes; it does not enable stack mode).
-        if (subtractBG) {
-            IJ.log("Subtracting background: " + bgMethod
-                   + " (radius=" + rollingBallRadius + ", smoothing=" + bgSmoothing + ")...");
-            String stackOpt = nSlices > 1 ? " stack" : "";
-            String bgOptions = "method=[" + bgMethod + "] radius=" + rollingBallRadius
-                             + " smoothing=" + bgSmoothing + " background=0 shrink=1" + stackOpt;
-            IJ.run(fretImp, "Subtract Background Plus", bgOptions);
-            IJ.run(cfpImp, "Subtract Background Plus", bgOptions);
-        }
-        
-        // Load LUT colors
-        if (!loadLUTColors(lutChoice)) {
-            IJ.log("Warning: Could not load LUT '" + lutChoice + "', using Fire");
-            loadLUTColors("Fire");
-        }
-        
-        // Pre-calculate constants (using float for precision - bug fix)
-        final float fRmin = (float) rmin;
-        final float fRrange = (float) (rmax - rmin);
-        final float fDmin = (float) dmin;
-        final float fDrange = (float) (dmax - dmin);
-        
-        // Create output stack
-        ImageStack outputStack = new ImageStack(width, height);
-        
-        // Multi-threaded or single-threaded processing
-        if (useMultiThread && nSlices > 1) {
-            processMultiThreaded(fretImp, cfpImp, outputStack, width, height, nSlices,
-                                 fRmin, fRrange, fDmin, fDrange);
-        } else {
-            processSingleThreaded(fretImp, cfpImp, outputStack, width, height, nSlices,
-                                  fRmin, fRrange, fDmin, fDrange);
-        }
-        
-        // Create output image
-        String title = "IMD-Rmax" + rmax + "-Rmin" + rmin + 
-                      "-Dmax" + (int)dmax + "-Dmin" + (int)dmin + "-" + lutChoice;
-        ImagePlus output = new ImagePlus(title, outputStack);
-        output.setCalibration(fretOrig.getCalibration().copy());
-        
-        // Cleanup
-        fretImp.close();
-        cfpImp.close();
-        
+        if (result == null) return;
+        long dt = System.currentTimeMillis() - t0;
+
+        result.show();
         IJ.showProgress(1.0);
         IJ.showStatus("IMD complete");
-        
-        return output;
+        IJ.log("=== IMD complete (" + dt + " ms) ===");
+        IJ.log("Output: " + result.getTitle());
+        if (S.testMode) IJ.log("*** TEST MODE: only timepoint " + clampedTestTimepoint() + " was rendered ***");
     }
-    
-    /**
-     * Single-threaded processing
-     */
-    private void processSingleThreaded(ImagePlus fretImp, ImagePlus cfpImp, 
-                                       ImageStack outputStack, int width, int height, int nSlices,
-                                       float fRmin, float fRrange, float fDmin, float fDrange) {
-        for (int slice = 1; slice <= nSlices; slice++) {
-            if (nSlices > 1) {
-                IJ.showProgress(slice - 1, nSlices);
-                IJ.showStatus("IMD: slice " + slice + "/" + nSlices);
+
+    // ==================================================================
+    // Dialogs
+    // ==================================================================
+
+    private boolean showModeDialog(boolean normalizedEntry) {
+        String display = S.display;
+        if (normalizedEntry && S.isRatioDisplay()) display = ImdSettings.DISPLAY_DRR0;
+
+        GenericDialog gd = new GenericDialog("IMD v" + VERSION + " - Mode");
+        gd.addChoice("Display:", ImdSettings.DISPLAYS, display);
+        gd.addChoice("Ratio_input:", ImdSettings.RATIO_INPUTS, S.ratioInput);
+        gd.addChoice("Baseline (R0/F0):", ImdSettings.BASELINES, S.baselineSource);
+        gd.addChoice("Brightness normalization:", ImdSettings.BRIGHTNESS_NORMS, S.brightnessNorm);
+        gd.addChoice("Match region:", ImdSettings.MATCH_REGIONS, S.matchRegion);
+        gd.addMessage("Ratio input: Ratio and dR/R0.   Baseline: dR/R0 and dF/F0.\n"
+                    + "Brightness normalization keeps the brightness stable over time (display only;\n"
+                    + "the colour is not affected). Histogram matching equalizes the whole distribution;\n"
+                    + "Gain only scales each timepoint linearly and is robust to changes in cell area.");
+        gd.showDialog();
+        if (gd.wasCanceled()) return false;
+        S.display = gd.getNextChoice();
+        S.ratioInput = gd.getNextChoice();
+        S.baselineSource = gd.getNextChoice();
+        S.brightnessNorm = gd.getNextChoice();
+        S.matchRegion = gd.getNextChoice();
+        return true;
+    }
+
+    private boolean showMainDialog(String[] titles, String[] luts) {
+        String lutDefault = contains(luts, S.lut) ? S.lut : LutUtil.defaultLut(luts);
+
+        GenericDialog gd = new GenericDialog("IMD v" + VERSION + " - " + S.display);
+
+        // ---- Input ----
+        gd.addMessage("=== Input ===");
+        if (S.isDFF0()) {
+            gd.addChoice("Image (F):", titles, titles[0]);
+            gd.addNumericField("F_channel (multi-channel images only):", S.singleChannel, 0);
+        } else if (S.isMultiChannelInput()) {
+            gd.addChoice("Multi-channel image:", titles, titles[0]);
+            gd.addNumericField("Acceptor (FRET) channel:", S.acceptorChannel, 0);
+            gd.addNumericField("Donor (CFP) channel:", S.donorChannel, 0);
+        } else {
+            gd.addChoice("FRET image:", titles, titles[0]);
+            gd.addChoice("CFP image:", titles, titles[Math.min(1, titles.length - 1)]);
+        }
+
+        // ---- Baseline ----
+        if (S.isNormalized()) {
+            gd.addMessage("=== Baseline (" + S.baselineSource + ") ===");
+            if (S.usesFixedBaseline()) {
+                gd.addMessage("Raw ROI means measured BEFORE background subtraction:");
+                if (S.isDFF0()) {
+                    gd.addNumericField("F0:", S.f0, 2);
+                } else {
+                    gd.addNumericField("FRET0:", S.fret0, 2);
+                    gd.addNumericField("CFP0:", S.cfp0, 2);
+                }
             }
-            
-            fretImp.setSlice(slice);
-            cfpImp.setSlice(slice);
-            
-            // Get pixel data as float (important for accurate ratio calculation)
-            float[] fretPixels = getFloatPixels(fretImp.getProcessor());
-            float[] cfpPixels = getFloatPixels(cfpImp.getProcessor());
-            
-            int[] rgbPixels = processPixelArrays(fretPixels, cfpPixels,
-                                                 width * height, fRmin, fRrange, fDmin, fDrange);
-            
-            outputStack.addSlice(new ColorProcessor(width, height, rgbPixels));
+            gd.addNumericField("Baseline_first timepoint:", S.baselineFirst, 0);
+            gd.addNumericField("Baseline_last timepoint:", S.baselineLast, 0);
+        }
+
+        // ---- Background ----
+        gd.addMessage("=== Background (Subtract Background Plus) ===");
+        gd.addCheckbox("Subtract background", S.subtractBG);
+        gd.addChoice("BG_method:", BackgroundSubtraction.METHODS, S.bgMethod);
+        gd.addNumericField("BG_radius (px):", S.bgRadius, 0);
+        gd.addNumericField("BG_smoothing sigma (px):", S.bgSmoothing, 1);
+
+        // ---- Colour ----
+        gd.addMessage("=== Colour ===");
+        if (S.isRatioDisplay()) {
+            gd.addNumericField("Ratio_max:", S.ratioMax, 3);
+            gd.addNumericField("Ratio_min:", S.ratioMin, 3);
+        } else {
+            gd.addNumericField("Delta_max:", S.deltaMax, 3);
+            gd.addNumericField("Delta_min:", S.deltaMin, 3);
+        }
+        gd.addChoice("LUT:", luts, lutDefault);
+
+        // ---- Brightness ----
+        gd.addMessage("=== Brightness (background-subtracted intensity) ===");
+        if (!S.isDFF0()) gd.addChoice("Brightness_source:", ImdSettings.BRIGHTNESS_SOURCES, S.brightnessSource);
+        gd.addNumericField("Intensity_max:", S.intensityMax, 0);
+        gd.addNumericField("Intensity_min:", S.intensityMin, 0);
+        if (!S.isDFF0()) gd.addNumericField("Donor_threshold (min CFP for a valid ratio):", S.minDenominator, 0);
+        if (S.usesHistogramMatching()) {
+            gd.addMessage(S.usesGainOnly()
+                ? "Gain only (" + S.matchRegion + "): each timepoint's brightness is scaled so that its\n"
+                  + "99th percentile matches the reference timepoints (linear within a frame)."
+                : "Histogram matching (" + S.matchRegion + "): each timepoint's brightness distribution\n"
+                  + "is mapped onto that of the reference timepoints.");
+            gd.addMessage("Intensity max/min are in reference units.\n"
+                        + "Set first=1 and last=(number of timepoints) to use all as reference.");
+            gd.addNumericField("Reference_first timepoint:", S.referenceFirst, 0);
+            gd.addNumericField("Reference_last timepoint:", S.referenceLast, 0);
+        }
+
+        // ---- Options ----
+        gd.addMessage("=== Options ===");
+        gd.addCheckbox("Test mode (render one timepoint only)", S.testMode);
+        gd.addNumericField("Test_timepoint:", S.testTimepoint, 0);
+        gd.addCheckbox("Multi-threaded processing", S.multiThread);
+        gd.addCheckbox("Save parameters", S.saveParams);
+
+        gd.showDialog();
+        if (gd.wasCanceled()) return false;
+
+        // ---- Read back in the same order ----
+        if (S.isDFF0()) {
+            idxA = gd.getNextChoiceIndex();
+            S.singleChannel = (int) gd.getNextNumber();
+        } else if (S.isMultiChannelInput()) {
+            idxA = gd.getNextChoiceIndex();
+            S.acceptorChannel = (int) gd.getNextNumber();
+            S.donorChannel = (int) gd.getNextNumber();
+        } else {
+            idxA = gd.getNextChoiceIndex();
+            idxB = gd.getNextChoiceIndex();
+        }
+        if (S.isNormalized()) {
+            if (S.usesFixedBaseline()) {
+                if (S.isDFF0()) {
+                    S.f0 = gd.getNextNumber();
+                } else {
+                    S.fret0 = gd.getNextNumber();
+                    S.cfp0 = gd.getNextNumber();
+                }
+            }
+            S.baselineFirst = (int) gd.getNextNumber();
+            S.baselineLast = (int) gd.getNextNumber();
+        }
+        S.subtractBG = gd.getNextBoolean();
+        S.bgMethod = gd.getNextChoice();
+        S.bgRadius = gd.getNextNumber();
+        S.bgSmoothing = gd.getNextNumber();
+        if (S.isRatioDisplay()) {
+            S.ratioMax = gd.getNextNumber();
+            S.ratioMin = gd.getNextNumber();
+        } else {
+            S.deltaMax = gd.getNextNumber();
+            S.deltaMin = gd.getNextNumber();
+        }
+        S.lut = gd.getNextChoice();
+        if (!S.isDFF0()) S.brightnessSource = gd.getNextChoice();
+        S.intensityMax = gd.getNextNumber();
+        S.intensityMin = gd.getNextNumber();
+        if (!S.isDFF0()) S.minDenominator = gd.getNextNumber();
+        if (S.usesHistogramMatching()) {
+            S.referenceFirst = (int) gd.getNextNumber();
+            S.referenceLast = (int) gd.getNextNumber();
+        }
+        S.testMode = gd.getNextBoolean();
+        S.testTimepoint = (int) gd.getNextNumber();
+        S.multiThread = gd.getNextBoolean();
+        S.saveParams = gd.getNextBoolean();
+
+        if (gd.invalidNumber()) {
+            IJ.error(TITLE, "A numeric field contains an invalid number.");
+            return false;
+        }
+        if (!(S.colourMax() > S.colourMin())) {
+            IJ.error(TITLE, (S.isRatioDisplay() ? "Ratio" : "Delta") + " max must be greater than min.");
+            return false;
+        }
+        if (!(S.intensityMax > S.intensityMin)) {
+            IJ.error(TITLE, "Intensity max must be greater than Intensity min.");
+            return false;
+        }
+        if (S.subtractBG && !(S.bgRadius > 0)) {
+            IJ.error(TITLE, "BG radius must be > 0.");
+            return false;
+        }
+        return true;
+    }
+
+    // ==================================================================
+    // Inputs
+    // ==================================================================
+
+    private boolean resolveInputs(int[] ids) {
+        ImagePlus a = WindowManager.getImage(ids[idxA]);
+        ImagePlus bCheck = (S.usesTwoChannels() && !S.isMultiChannelInput()) ? WindowManager.getImage(ids[idxB]) : null;
+        if (a.getBitDepth() == 24 || (bCheck != null && bCheck.getBitDepth() == 24)) {
+            IJ.error(TITLE, "RGB images are not supported. Use 8-, 16- or 32-bit grayscale images.");
+            return false;
+        }
+        if (S.isDFF0()) {
+            int nc = a.getNChannels();
+            if (nc > 1) {
+                if (S.singleChannel < 1 || S.singleChannel > nc) {
+                    IJ.error(TITLE, "F channel must be between 1 and " + nc + ".");
+                    return false;
+                }
+                srcA = channelView(a, S.singleChannel);
+                inputDescription = a.getTitle() + " (channel " + S.singleChannel + ")";
+            } else {
+                srcA = a;
+                inputDescription = a.getTitle();
+            }
+            srcB = null;
+            roiSource = a;
+            return true;
+        }
+        if (S.isMultiChannelInput()) {
+            int nc = a.getNChannels();
+            if (nc < 2) {
+                IJ.error(TITLE, "\"" + a.getTitle() + "\" has only " + nc + " channel(s). Need at least 2.");
+                return false;
+            }
+            if (S.acceptorChannel < 1 || S.acceptorChannel > nc || S.donorChannel < 1 || S.donorChannel > nc) {
+                IJ.error(TITLE, "Channel numbers must be between 1 and " + nc + ".");
+                return false;
+            }
+            if (S.acceptorChannel == S.donorChannel) {
+                IJ.error(TITLE, "Acceptor and donor channels must be different.");
+                return false;
+            }
+            srcA = channelView(a, S.acceptorChannel);
+            srcB = channelView(a, S.donorChannel);
+            roiSource = a;
+            inputDescription = a.getTitle() + " (FRET = ch" + S.acceptorChannel + ", CFP = ch" + S.donorChannel + ")";
+            return true;
+        }
+        ImagePlus b = WindowManager.getImage(ids[idxB]);
+        if (a == b) {
+            IJ.error(TITLE, "Please select different images for FRET and CFP.");
+            return false;
+        }
+        if (a.getNChannels() > 1 || b.getNChannels() > 1) {
+            IJ.error(TITLE, "A selected image has several channels.\n"
+                          + "Use \"Single multi-channel stack\" as the ratio input instead.");
+            return false;
+        }
+        if (a.getWidth() != b.getWidth() || a.getHeight() != b.getHeight()
+                || a.getStackSize() != b.getStackSize()) {
+            IJ.error(TITLE, "FRET and CFP must have the same width, height and number of slices.");
+            return false;
+        }
+        srcA = a;
+        srcB = b;
+        roiSource = a;
+        inputDescription = "FRET = " + a.getTitle() + ", CFP = " + b.getTitle();
+        return true;
+    }
+
+    /**
+     * One channel of a hyperstack as a single-channel image that shares the pixel arrays
+     * (no copy, and unlike Duplicator it is never cropped to an ROI on the source).
+     */
+    static ImagePlus channelView(ImagePlus imp, int channel) {
+        ImageStack src = imp.getStack();
+        int nz = imp.getNSlices(), nt = imp.getNFrames();
+        ImageStack out = new ImageStack(imp.getWidth(), imp.getHeight());
+        for (int t = 1; t <= nt; t++) {
+            for (int z = 1; z <= nz; z++) {
+                int idx = imp.getStackIndex(channel, z, t);
+                out.addSlice(src.getSliceLabel(idx), src.getProcessor(idx));
+            }
+        }
+        ImagePlus v = new ImagePlus(imp.getTitle() + "-C" + channel, out);
+        v.setDimensions(1, nz, nt);
+        v.setCalibration(imp.getCalibration().copy());
+        return v;
+    }
+
+    private void resolveTimepoints() {
+        int n = srcA.getStackSize();
+        nZ = srcA.getNSlices();
+        nT = srcA.getNFrames();
+        if (nZ * nT != n) {
+            nZ = 1;
+            nT = n;
+        }
+        zAsTime = false;
+        if (nT == 1 && nZ > 1) {
+            // Plain stack without a T axis (e.g. a time-lapse saved as slices):
+            // treat each slice as a timepoint, as earlier versions did.
+            zAsTime = true;
+            nT = nZ;
+            nZ = 1;
         }
     }
-    
-    /**
-     * Multi-threaded processing for stacks
-     */
-    private void processMultiThreaded(ImagePlus fretImp, ImagePlus cfpImp,
-                                      ImageStack outputStack, int width, int height, int nSlices,
-                                      float fRmin, float fRrange, float fDmin, float fDrange) {
-        
-        // Pre-extract all slice data as float arrays (bug fix: ensures float precision)
-        final float[][] fretData = new float[nSlices][];
-        final float[][] cfpData = new float[nSlices][];
-        
-        for (int s = 0; s < nSlices; s++) {
-            fretImp.setSlice(s + 1);
-            cfpImp.setSlice(s + 1);
-            fretData[s] = getFloatPixels(fretImp.getProcessor());
-            cfpData[s] = getFloatPixels(cfpImp.getProcessor());
+
+    private void clampFrameRanges() {
+        if (S.isNormalized()) {
+            int[] b = clampRange(S.baselineFirst, S.baselineLast, "Baseline");
+            S.baselineFirst = b[0];
+            S.baselineLast = b[1];
         }
-        
-        // Prepare result array
-        final int[][] results = new int[nSlices][];
-        
-        int nThreads = Runtime.getRuntime().availableProcessors();
-        ExecutorService executor = Executors.newFixedThreadPool(nThreads);
-        AtomicInteger progress = new AtomicInteger(0);
-        
-        IJ.log("Using " + nThreads + " threads");
-        
-        // Submit tasks
-        for (int s = 0; s < nSlices; s++) {
-            final int slice = s;
-            executor.submit(() -> {
-                results[slice] = processPixelArrays(fretData[slice], cfpData[slice],
-                                                    width * height, fRmin, fRrange, fDmin, fDrange);
-                int done = progress.incrementAndGet();
-                IJ.showProgress(done, nSlices);
-                IJ.showStatus("IMD: " + done + "/" + nSlices);
+        if (S.usesHistogramMatching()) {
+            int[] r = clampRange(S.referenceFirst, S.referenceLast, "Reference");
+            S.referenceFirst = r[0];
+            S.referenceLast = r[1];
+        }
+    }
+
+    private int[] clampRange(int first, int last, String name) {
+        int f = Math.max(1, Math.min(first, nT));
+        int l = Math.max(f, Math.min(last, nT));
+        if (f != first || l != last) {
+            IJ.log("Note: " + name + " timepoints " + first + "-" + last + " adjusted to " + f + "-" + l
+                 + " (data has " + nT + " timepoint(s)).");
+        }
+        return new int[] { f, l };
+    }
+
+    private int clampedTestTimepoint() {
+        return Math.max(1, Math.min(S.testTimepoint, nT));
+    }
+
+    // ==================================================================
+    // ROIs
+    // ==================================================================
+
+    private static Roi areaRoi(ImagePlus imp) {
+        Roi r = imp.getRoi();
+        return (r != null && r.isArea()) ? (Roi) r.clone() : null;
+    }
+
+    private static Roi promptRoi(ImagePlus src, String purpose, String message, Roi preset) {
+        if (src.getWindow() != null) src.getWindow().toFront();
+        else src.show();
+        if (preset != null) src.setRoi((Roi) preset.clone());
+        WaitForUserDialog d = new WaitForUserDialog("IMD - ROI for " + purpose,
+            message + "\n \nImage: " + src.getTitle() + "\nThen click OK.");
+        d.show();
+        if (d.escPressed()) return null;
+        Roi r = areaRoi(src);
+        if (r == null) IJ.error(TITLE, "No area ROI was provided for " + purpose + ".");
+        return r;
+    }
+
+    static byte[] roiMask(Roi roi, int w, int h) {
+        ByteProcessor m = new ByteProcessor(w, h);
+        m.setValue(255);
+        m.fill(roi);
+        return (byte[]) m.getPixels();
+    }
+
+    // ==================================================================
+    // Processing
+    // ==================================================================
+
+    private ImagePlus process(byte[][] lut, Roi baselineRoi, Roi matchRoi) {
+        final int w = srcA.getWidth(), h = srcA.getHeight();
+
+        IJ.log("\n=== IMD v" + VERSION + " ===");
+        IJ.log("Display: " + S.display + "   Input: " + inputDescription);
+        IJ.log("Timepoints: " + nT + (nZ > 1 ? ", z-slices: " + nZ : ""));
+
+        // ---- Which timepoints are needed ----
+        int[] renderT = S.testMode ? new int[] { clampedTestTimepoint() } : range(1, nT);
+        TreeSet<Integer> needSet = new TreeSet<>();
+        for (int t : renderT) needSet.add(t);
+        if (S.usesRoiBaseline()) for (int t = S.baselineFirst; t <= S.baselineLast; t++) needSet.add(t);
+        if (S.usesHistogramMatching()) for (int t = S.referenceFirst; t <= S.referenceLast; t++) needSet.add(t);
+        int[] needed = toArray(needSet);
+        final int[] pos = new int[nT + 1]; // timepoint -> index in the working stacks
+        java.util.Arrays.fill(pos, -1);
+        for (int i = 0; i < needed.length; i++) pos[needed[i]] = i;
+
+        // ---- Working copies (only the needed timepoints), background-subtracted ----
+        ImagePlus workA = workingCopy(srcA, needed, "IMD-work-A");
+        ImagePlus workB = srcB != null ? workingCopy(srcB, needed, "IMD-work-B") : null;
+        if (S.subtractBG) {
+            IJ.log("Background: " + S.bgMethod + " (radius=" + S.bgRadius + ", smoothing=" + S.bgSmoothing + ")");
+            IJ.showStatus("IMD: subtracting background...");
+            BackgroundSubtraction.subtract(workA, S.bgMethod, S.bgRadius, S.bgSmoothing);
+            if (workB != null) BackgroundSubtraction.subtract(workB, S.bgMethod, S.bgRadius, S.bgSmoothing);
+        } else {
+            IJ.log("Background: not subtracted");
+        }
+        final ImageStack stA = workA.getStack();
+        final ImageStack stB = workB != null ? workB.getStack() : null;
+
+        // ---- Baseline (R0 / F0) ----
+        double baseline = 1.0;
+        if (S.isNormalized()) {
+            baseline = S.usesRoiBaseline()
+                ? measureBaselineFromRoi(stA, stB, pos, roiMask(baselineRoi, w, h))
+                : fixedBaseline();
+            if (!(baseline > 0) || Double.isInfinite(baseline)) {
+                throw new IllegalStateException("Could not obtain a valid " + (S.isDFF0() ? "F0" : "R0")
+                    + " (value = " + IJ.d2s(baseline, 5) + "). Nothing was rendered.");
+            }
+            IJ.log((S.isDFF0() ? "F0" : "R0") + " = " + IJ.d2s(baseline, 5));
+        }
+
+        final ImdRenderer renderer = new ImdRenderer(S.kind(), S.colourMin(), S.colourMax(),
+            S.intensityMin, S.intensityMax, baseline, S.isDFF0() ? 0 : S.minDenominator,
+            S.brightnessSourceCode(), lut);
+        IJ.log("Colour range: " + S.colourMin() + " to " + S.colourMax() + "   LUT: " + S.lut);
+        IJ.log("Intensity range: " + S.intensityMin + " to " + S.intensityMax
+             + (S.isDFF0() ? "" : "   Brightness source: " + S.brightnessSource));
+        if (!S.isDFF0() && S.minDenominator <= 0 && renderer.brightnessSource() != ImdRenderer.SRC_CFP) {
+            IJ.log("Hint: with brightness from FRET/average, pixels with very low CFP can show the maximum\n"
+                 + "colour. Set 'Donor threshold' to about the background noise level of CFP.");
+        }
+
+        // ---- Histogram matching: reference distribution ----
+        final byte[] region = S.usesRoiMatching() ? roiMask(matchRoi, w, h) : null;
+        final double[] refQ;
+        final double histLo, histHi;
+        if (S.usesHistogramMatching()) {
+            if (region != null && countNonZero(region) == 0) {
+                throw new IllegalStateException("The histogram-matching ROI contains no pixels.");
+            }
+            TreeSet<Integer> scan = new TreeSet<>();
+            for (int t : renderT) scan.add(t);
+            for (int t = S.referenceFirst; t <= S.referenceLast; t++) scan.add(t);
+            double[] mm = brightnessRange(stA, stB, pos, toArray(scan), region, renderer.brightnessSource());
+            histLo = mm[0];
+            histHi = mm[1];
+            HistogramMatcher.Histogram ref = new HistogramMatcher.Histogram(histLo, histHi);
+            for (int t = S.referenceFirst; t <= S.referenceLast; t++) {
+                for (int z = 1; z <= nZ; z++) {
+                    float[][] ab = slicePair(stA, stB, pos, t, z);
+                    ref.add(ImdRenderer.brightness(ab[0], ab[1], renderer.brightnessSource()), region);
+                }
+            }
+            refQ = ref.quantiles(HistogramMatcher.N_QUANTILES);
+            if (refQ == null) throw new IllegalStateException("The reference timepoints contain no valid pixels.");
+            IJ.log(S.brightnessNorm + ": region = " + S.matchRegion + ", reference timepoints "
+                 + S.referenceFirst + "-" + S.referenceLast
+                 + " (reference median = " + IJ.d2s(refQ[refQ.length / 2], 1)
+                 + ", 99th pct = " + IJ.d2s(refQ[(int) Math.round(0.99 * (refQ.length - 1))], 1) + ")");
+        } else {
+            refQ = null;
+            histLo = histHi = 0;
+        }
+
+        // ---- Render ----
+        final int nRender = renderT.length;
+        final int[][][] rgb = new int[nRender][][];
+        final boolean gainOnly = S.usesGainOnly();
+        final double[] gains = new double[nRender];
+        final AtomicInteger done = new AtomicInteger();
+        List<Callable<Void>> tasks = new ArrayList<>();
+        for (int k = 0; k < nRender; k++) {
+            final int ki = k, t = renderT[k];
+            tasks.add(() -> {
+                int[][] out = new int[nZ][];
+                float[][][] ab = new float[nZ][][];
+                float[][] bright = new float[nZ][];
+                for (int z = 1; z <= nZ; z++) {
+                    ab[z - 1] = slicePair(stA, stB, pos, t, z);
+                    bright[z - 1] = ImdRenderer.brightness(ab[z - 1][0], ab[z - 1][1], renderer.brightnessSource());
+                }
+                if (refQ != null) {
+                    HistogramMatcher.Histogram hs = new HistogramMatcher.Histogram(histLo, histHi);
+                    for (int z = 0; z < nZ; z++) hs.add(bright[z], region);
+                    double[] srcQ = hs.quantiles(HistogramMatcher.N_QUANTILES);
+                    HistogramMatcher.Mapping map = gainOnly
+                        ? HistogramMatcher.gainFromQuantiles(srcQ, refQ)
+                        : HistogramMatcher.Mapping.fromQuantiles(srcQ, refQ);
+                    gains[ki] = map.gainValue();
+                    for (int z = 0; z < nZ; z++) map.applyInPlace(bright[z]);
+                }
+                for (int z = 0; z < nZ; z++) out[z] = renderer.render(ab[z][0], ab[z][1], bright[z]);
+                rgb[ki] = out;
+                int d = done.incrementAndGet();
+                IJ.showProgress(d, nRender);
+                IJ.showStatus("IMD: " + d + "/" + nRender);
+                return null;
             });
         }
-        
-        // Wait for completion
-        executor.shutdown();
-        try {
-            executor.awaitTermination(1, TimeUnit.HOURS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        runTasks(tasks, S.multiThread && nRender > 1);
+        if (gainOnly) {
+            double gMin = Double.POSITIVE_INFINITY, gMax = 0;
+            for (double g : gains) { gMin = Math.min(gMin, g); gMax = Math.max(gMax, g); }
+            IJ.log("Brightness gain per timepoint: " + IJ.d2s(gMin, 3) + " to " + IJ.d2s(gMax, 3));
         }
-        
-        // Add results to stack
-        for (int s = 0; s < nSlices; s++) {
-            outputStack.addSlice(new ColorProcessor(width, height, results[s]));
+
+        workA.flush();
+        if (workB != null) workB.flush();
+
+        // ---- Output ----
+        ImageStack out = new ImageStack(w, h);
+        for (int k = 0; k < nRender; k++) {
+            for (int z = 0; z < nZ; z++) out.addSlice(null, new ColorProcessor(w, h, rgb[k][z]));
         }
-    }
-    
-    /**
-     * Core pixel processing - with bug fixes
-     * - Uses float division for accurate ratio
-     * - Supports multiple mask sources
-     */
-    private int[] processPixelArrays(float[] fretPixels, float[] cfpPixels, int size,
-                                     float fRmin, float fRrange, float fDmin, float fDrange) {
-        int[] rgbPixels = new int[size];
-        
-        // Local references for speed
-        final byte[] reds = this.lutReds;
-        final byte[] greens = this.lutGreens;
-        final byte[] blues = this.lutBlues;
-        
-        for (int i = 0; i < size; i++) {
-            float fretVal = fretPixels[i];
-            float cfpVal = cfpPixels[i];
-            
-            // Calculate ratio using FLOAT division (bug fix)
-            float ratio;
-            if (cfpVal != 0) {
-                ratio = fretVal / cfpVal;
-            } else {
-                ratio = 0;
-            }
-            
-            // Handle NaN
-            if (Float.isNaN(ratio)) {
-                ratio = 0;
-            }
-            
-            // Normalize ratio to 0-1
-            float normRatio = (ratio - fRmin) / fRrange;
-            if (normRatio < 0) normRatio = 0;
-            else if (normRatio > 1) normRatio = 1;
-            
-            // LUT index (0-255)
-            int idx = (int) (normRatio * 255);
-            if (idx > 255) idx = 255;
-            if (idx < 0) idx = 0;
-            
-            // Calculate mask from selected source (bug fix: use processed image)
-            float maskValue;
-            if (maskSource.equals("FRET")) {
-                maskValue = fretVal;
-            } else if (maskSource.equals("Average (CFP+FRET)/2")) {
-                maskValue = (cfpVal + fretVal) / 2.0f;
-            } else {
-                // Default: CFP (Donor)
-                maskValue = cfpVal;
-            }
-            
-            float mask = (maskValue - fDmin) / fDrange;
-            if (mask < 0) mask = 0;
-            else if (mask > 1) mask = 1;
-            
-            // Apply LUT and mask
-            int r = (int) ((reds[idx] & 0xff) * mask);
-            int g = (int) ((greens[idx] & 0xff) * mask);
-            int b = (int) ((blues[idx] & 0xff) * mask);
-            
-            // Clamp values (shouldn't be necessary but for safety)
-            if (r > 255) r = 255;
-            if (g > 255) g = 255;
-            if (b > 255) b = 255;
-            
-            rgbPixels[i] = (r << 16) | (g << 8) | b;
-        }
-        
-        return rgbPixels;
-    }
-    
-    /**
-     * Get pixels as float array (handles 8, 16, 32-bit)
-     * This ensures accurate ratio calculation regardless of input bit depth
-     */
-    private float[] getFloatPixels(ImageProcessor ip) {
-        int size = ip.getWidth() * ip.getHeight();
-        float[] result = new float[size];
-        
-        if (ip instanceof FloatProcessor) {
-            float[] src = (float[]) ip.getPixels();
-            System.arraycopy(src, 0, result, 0, size);
-        } else if (ip instanceof ShortProcessor) {
-            short[] pixels = (short[]) ip.getPixels();
-            for (int i = 0; i < size; i++) {
-                result[i] = pixels[i] & 0xffff;
-            }
-        } else if (ip instanceof ByteProcessor) {
-            byte[] pixels = (byte[]) ip.getPixels();
-            for (int i = 0; i < size; i++) {
-                result[i] = pixels[i] & 0xff;
-            }
-        } else {
-            // Fallback for other types
-            for (int i = 0; i < size; i++) {
-                result[i] = ip.getf(i);
-            }
-        }
+        ImagePlus result = new ImagePlus(outputTitle(), out);
+        if (zAsTime) result.setDimensions(1, nRender, 1);
+        else result.setDimensions(1, nZ, nRender);
+        if (result.getNSlices() > 1 && result.getNFrames() > 1) result.setOpenAsHyperStack(true);
+        result.setCalibration(srcA.getCalibration().copy());
+        result.setProperty("Info", info(baseline));
         return result;
     }
-    
+
+    // ---- Working data ----
+
+    /** Copies the slices of the given timepoints (all z) into a new, independent image. */
+    private ImagePlus workingCopy(ImagePlus src, int[] timepoints, String title) {
+        ImageStack s = src.getStack();
+        ImageStack ws = new ImageStack(src.getWidth(), src.getHeight());
+        for (int t : timepoints) {
+            for (int z = 1; z <= nZ; z++) {
+                ws.addSlice(null, s.getProcessor(stackIndex(t, z)).duplicate());
+            }
+        }
+        ImagePlus imp = new ImagePlus(title, ws);
+        imp.setCalibration(src.getCalibration().copy());
+        return imp;
+    }
+
+    private int stackIndex(int t, int z) {
+        return (t - 1) * nZ + z;
+    }
+
+    /** Float pixels {A, B} of working slice (t, z); B is null in dF/F0. */
+    private float[][] slicePair(ImageStack stA, ImageStack stB, int[] pos, int t, int z) {
+        int n = pos[t] * nZ + z;
+        float[] a = toFloat(stA.getPixels(n));
+        float[] b = stB != null ? toFloat(stB.getPixels(n)) : null;
+        return new float[][] { a, b };
+    }
+
+    static float[] toFloat(Object pixels) {
+        if (pixels instanceof float[]) return ((float[]) pixels).clone();
+        if (pixels instanceof short[]) {
+            short[] p = (short[]) pixels;
+            float[] f = new float[p.length];
+            for (int i = 0; i < p.length; i++) f[i] = p[i] & 0xffff;
+            return f;
+        }
+        if (pixels instanceof byte[]) {
+            byte[] p = (byte[]) pixels;
+            float[] f = new float[p.length];
+            for (int i = 0; i < p.length; i++) f[i] = p[i] & 0xff;
+            return f;
+        }
+        throw new IllegalStateException("RGB or unsupported image type. IMD needs 8-, 16- or 32-bit grayscale images.");
+    }
+
+    // ---- Baselines ----
+
     /**
-     * Load LUT colors into arrays
-     * Fixed: properly handles LUT loading and returns success status
+     * dR/R0: per-timepoint ratio of ROI sums (= ratio of ROI means) on background-subtracted
+     * data, averaged over the baseline timepoints. dF/F0: ROI mean, averaged.
      */
-    private boolean loadLUTColors(String lutName) {
+    private double measureBaselineFromRoi(ImageStack stA, ImageStack stB, int[] pos, byte[] mask) {
+        double acc = 0;
+        int count = 0;
+        for (int t = S.baselineFirst; t <= S.baselineLast; t++) {
+            double sumA = 0, sumB = 0;
+            long n = 0;
+            for (int z = 1; z <= nZ; z++) {
+                float[][] ab = slicePair(stA, stB, pos, t, z);
+                for (int i = 0; i < mask.length; i++) {
+                    if (mask[i] == 0) continue;
+                    sumA += ab[0][i];
+                    if (ab[1] != null) sumB += ab[1][i];
+                    n++;
+                }
+            }
+            if (n == 0) continue;
+            if (S.isDFF0()) {
+                acc += sumA / n;
+                count++;
+            } else if (sumB > 0) {
+                acc += sumA / sumB;
+                count++;
+            }
+        }
+        double v = count > 0 ? acc / count : Double.NaN;
+        IJ.log("Baseline from ROI over timepoints " + S.baselineFirst + "-" + S.baselineLast
+             + (S.subtractBG ? " (background-subtracted)" : ""));
+        return v;
+    }
+
+    /**
+     * Fixed baseline: raw FRET0/CFP0 (or F0) minus a scalar background, the mean of the
+     * SBP "Create background" image over the baseline timepoints.
+     */
+    private double fixedBaseline() {
+        if (S.isDFF0()) {
+            double bg = S.subtractBG ? scalarBackground(srcA) : 0;
+            IJ.log("F_bg = " + IJ.d2s(bg, 3));
+            return S.f0 - bg;
+        }
+        double fretBg = S.subtractBG ? scalarBackground(srcA) : 0;
+        double cfpBg = S.subtractBG ? scalarBackground(srcB) : 0;
+        IJ.log("FRET_bg = " + IJ.d2s(fretBg, 3) + "   CFP_bg = " + IJ.d2s(cfpBg, 3));
+        double cfp = S.cfp0 - cfpBg, fret = S.fret0 - fretBg;
+        if (!(cfp > 0)) {
+            throw new IllegalStateException("CFP0 - CFP_bg must be > 0 (CFP0 = " + S.cfp0
+                + ", CFP_bg = " + IJ.d2s(cfpBg, 2) + ").");
+        }
+        if (!(fret > 0)) IJ.log("Warning: FRET0 - FRET_bg <= 0; R0 will be non-positive.");
+        return fret / cfp;
+    }
+
+    private double scalarBackground(ImagePlus src) {
+        ImagePlus tmp = workingCopy(src, range(S.baselineFirst, S.baselineLast), "IMD-bg");
+        BackgroundSubtraction.createBackground(tmp, S.bgMethod, S.bgRadius, S.bgSmoothing);
+        ImageStack st = tmp.getStack();
+        double sum = 0;
+        long count = 0;
+        for (int i = 1; i <= st.getSize(); i++) {
+            float[] p = toFloat(st.getPixels(i));
+            for (float v : p) sum += v;
+            count += p.length;
+        }
+        tmp.flush();
+        return count > 0 ? sum / count : 0;
+    }
+
+    // ---- Histogram matching helpers ----
+
+    private double[] brightnessRange(ImageStack stA, ImageStack stB, int[] pos, int[] timepoints,
+                                     byte[] region, int source) {
+        double lo = Double.POSITIVE_INFINITY, hi = Double.NEGATIVE_INFINITY;
+        for (int t : timepoints) {
+            for (int z = 1; z <= nZ; z++) {
+                float[][] ab = slicePair(stA, stB, pos, t, z);
+                float[] br = ImdRenderer.brightness(ab[0], ab[1], source);
+                for (int i = 0; i < br.length; i++) {
+                    if (region != null && region[i] == 0) continue;
+                    float v = br[i];
+                    if (v != v) continue;
+                    if (v < lo) lo = v;
+                    if (v > hi) hi = v;
+                }
+            }
+        }
+        if (lo > hi) { lo = 0; hi = 1; }
+        if (hi == lo) hi = lo + 1;
+        return new double[] { lo, hi };
+    }
+
+    private static int countNonZero(byte[] m) {
+        int n = 0;
+        for (byte b : m) if (b != 0) n++;
+        return n;
+    }
+
+    // ---- Threads ----
+
+    private static void runTasks(List<Callable<Void>> tasks, boolean parallel) {
+        if (!parallel) {
+            try {
+                for (Callable<Void> c : tasks) c.call();
+            } catch (RuntimeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IllegalStateException("Rendering failed: " + e, e);
+            }
+            return;
+        }
+        int nThreads = Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), tasks.size()));
+        ExecutorService ex = Executors.newFixedThreadPool(nThreads);
         try {
-            // Create a test image to apply LUT
-            ByteProcessor bp = new ByteProcessor(256, 1);
-            for (int i = 0; i < 256; i++) {
-                bp.set(i, 0, i);
-            }
-            ImagePlus tempImp = new ImagePlus("temp", bp);
-            
-            // Try to apply the LUT
-            IJ.run(tempImp, lutName, "");
-            
-            // Get the LUT
-            LUT lut = tempImp.getProcessor().getLut();
-            if (lut != null) {
-                lut.getReds(lutReds);
-                lut.getGreens(lutGreens);
-                lut.getBlues(lutBlues);
-                tempImp.close();
-                return true;
-            }
-            
-            tempImp.close();
-            return false;
-            
-        } catch (Exception e) {
-            IJ.log("Error loading LUT: " + e.getMessage());
-            return false;
+            List<Future<Void>> fs = ex.invokeAll(tasks);
+            for (Future<Void> f : fs) f.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Rendering was interrupted.");
+        } catch (ExecutionException e) {
+            Throwable c = e.getCause();
+            if (c instanceof RuntimeException) throw (RuntimeException) c;
+            throw new IllegalStateException("Rendering failed: " + c, c);
+        } finally {
+            ex.shutdownNow();
         }
     }
-    
-    /**
-     * Get available LUTs - comprehensive list
-     */
-    private String[] getAvailableLUTs() {
-        TreeSet<String> luts = new TreeSet<>();
-        
-        // Built-in LUTs (comprehensive list)
-        String[] builtIn = {
-            "Grays", "Fire", "Ice", "Spectrum", "Red", "Green", "Blue",
-            "Cyan", "Magenta", "Yellow", "Red/Green", "physics", "Jet", 
-            "Thermal", "Rainbow RGB", "Red Hot", "Green Fire Blue", 
-            "16 colors", "5 ramps", "6 shades"
-        };
-        Collections.addAll(luts, builtIn);
-        
-        // Custom LUTs from luts folder
-        String ijDir = IJ.getDirectory("imagej");
-        if (ijDir != null) {
-            String lutDir = ijDir + "luts" + File.separator;
-            File folder = new File(lutDir);
-            if (folder.exists() && folder.isDirectory()) {
-                File[] files = folder.listFiles((d, n) -> n.endsWith(".lut"));
-                if (files != null) {
-                    for (File f : files) {
-                        String name = f.getName();
-                        luts.add(name.substring(0, name.length() - 4));
-                    }
-                }
-            }
+
+    // ---- Output metadata ----
+
+    private String outputTitle() {
+        String t;
+        if (S.isRatioDisplay()) {
+            t = "IMD-Rmax" + S.ratioMax + "-Rmin" + S.ratioMin
+              + "-Dmax" + (long) S.intensityMax + "-Dmin" + (long) S.intensityMin + "-" + S.lut;
+        } else {
+            t = "NIMD-" + (S.isDFF0() ? "dFF0" : "dRR0") + "-max" + S.deltaMax + "-min" + S.deltaMin + "-" + S.lut;
         }
-        
-        return luts.toArray(new String[0]);
+        if (S.usesHistogramMatching()) t += S.usesGainOnly() ? "-GAIN" : "-HM";
+        if (S.testMode) t += "-test-t" + clampedTestTimepoint();
+        return t;
     }
-    
-    /**
-     * Load parameters from file
-     */
-    private void loadParameters() {
-        String ijDir = IJ.getDirectory("imagej");
-        if (ijDir == null) return;
-        
-        String paramFile = ijDir + "IMD_parameters.txt";
-        File f = new File(paramFile);
-        if (!f.exists()) return;
-        
-        try (BufferedReader reader = new BufferedReader(new FileReader(f))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                line = line.trim();
-                if (line.startsWith("rmax=")) {
-                    rmax = Double.parseDouble(line.substring(5));
-                } else if (line.startsWith("rmin=")) {
-                    rmin = Double.parseDouble(line.substring(5));
-                } else if (line.startsWith("dmax=")) {
-                    dmax = Double.parseDouble(line.substring(5));
-                } else if (line.startsWith("dmin=")) {
-                    dmin = Double.parseDouble(line.substring(5));
-                } else if (line.startsWith("rolling_ball_radius=")) {
-                    rollingBallRadius = Double.parseDouble(line.substring(20));
-                } else if (line.startsWith("bg_smoothing=")) {
-                    bgSmoothing = Double.parseDouble(line.substring(13));
-                } else if (line.startsWith("bg_method=")) {
-                    bgMethod = line.substring(10).trim();
-                } else if (line.startsWith("lut=")) {
-                    lutChoice = line.substring(4).trim();
-                } else if (line.startsWith("mask_source=")) {
-                    maskSource = line.substring(12).trim();
-                } else if (line.startsWith("acceptor_channel=")) {
-                    acceptorChannel = Integer.parseInt(line.substring(17).trim());
-                } else if (line.startsWith("donor_channel=")) {
-                    donorChannel = Integer.parseInt(line.substring(14).trim());
-                }
-            }
-        } catch (Exception e) { 
-            // Ignore errors, use defaults
+
+    private String info(double baseline) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("IMD version: ").append(VERSION).append('\n');
+        sb.append("Display: ").append(S.display).append('\n');
+        sb.append("Input: ").append(inputDescription).append('\n');
+        if (S.isNormalized()) {
+            sb.append("Baseline: ").append(S.baselineSource).append(", timepoints ")
+              .append(S.baselineFirst).append('-').append(S.baselineLast).append('\n');
+            sb.append(S.isDFF0() ? "F0: " : "R0: ").append(baseline).append('\n');
         }
+        sb.append("Colour range: ").append(S.colourMin()).append(" to ").append(S.colourMax()).append('\n');
+        sb.append("LUT: ").append(S.lut).append('\n');
+        if (!S.isDFF0()) {
+            sb.append("Brightness source: ").append(S.brightnessSource).append('\n');
+            sb.append("Donor threshold: ").append(S.minDenominator).append('\n');
+        }
+        sb.append("Intensity range: ").append(S.intensityMin).append(" to ").append(S.intensityMax).append('\n');
+        sb.append("Background subtraction: ").append(S.subtractBG
+            ? S.bgMethod + ", radius " + S.bgRadius + ", smoothing " + S.bgSmoothing : "none").append('\n');
+        sb.append("Brightness normalization: ").append(S.brightnessNorm);
+        if (S.usesHistogramMatching()) {
+            sb.append(" (").append(S.matchRegion).append(", reference timepoints ")
+              .append(S.referenceFirst).append('-').append(S.referenceLast).append(')');
+        }
+        sb.append('\n');
+        if (S.testMode) sb.append("Test mode: timepoint ").append(clampedTestTimepoint()).append('\n');
+        return sb.toString();
     }
-    
-    /**
-     * Save parameters to file
-     */
-    private void saveParameters() {
-        String ijDir = IJ.getDirectory("imagej");
-        if (ijDir == null) return;
-        
-        String paramFile = ijDir + "IMD_parameters.txt";
-        try (PrintWriter w = new PrintWriter(new FileWriter(paramFile))) {
-            w.println("rmax=" + rmax);
-            w.println("rmin=" + rmin);
-            w.println("dmax=" + dmax);
-            w.println("dmin=" + dmin);
-            w.println("rolling_ball_radius=" + rollingBallRadius);
-            w.println("bg_smoothing=" + bgSmoothing);
-            w.println("bg_method=" + bgMethod);
-            w.println("lut=" + lutChoice);
-            w.println("mask_source=" + maskSource);
-            w.println("acceptor_channel=" + acceptorChannel);
-            w.println("donor_channel=" + donorChannel);
-            IJ.log("Parameters saved to: " + paramFile);
-        } catch (Exception e) {
-            IJ.log("Warning: Could not save parameters");
-        }
+
+    // ---- Small utilities ----
+
+    private static int[] range(int first, int last) {
+        int[] r = new int[Math.max(0, last - first + 1)];
+        for (int i = 0; i < r.length; i++) r[i] = first + i;
+        return r;
+    }
+
+    private static int[] toArray(TreeSet<Integer> set) {
+        int[] a = new int[set.size()];
+        int i = 0;
+        for (int v : set) a[i++] = v;
+        return a;
+    }
+
+    private static boolean contains(String[] arr, String v) {
+        for (String s : arr) if (s.equals(v)) return true;
+        return false;
     }
 }

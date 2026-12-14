@@ -5,6 +5,57 @@ All notable changes to the Intensity Modulated Display (IMD) ImageJ Plugin will 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-11
+
+### Added
+- **Normalized IMD merged into this plugin.** New *Display* choice: Ratio, dR/R0, dF/F0, with
+  ROI (pre-stimulus mean) or fixed-value baselines, as in Normalized IMD 1.1.0. The menu entry
+  "Normalized IMD (dR/R0, dF/F0)" now runs this plugin with dR/R0 preselected.
+- **Brightness normalization over time** (display only; the colour is never changed):
+  - *Histogram matching*: per-timepoint quantile mapping of the brightness onto the
+    distribution of user-selected reference timepoints.
+  - *Gain only (match 99th percentile)*: one multiplicative factor per timepoint; linear within
+    a frame and robust to changes in the fraction of the image covered by cells.
+  - Matching region: whole image or an ROI (the transform is applied to the whole frame).
+- **Test timepoint**: test mode can render any timepoint (e.g. post-stimulus), not only the
+  first. Baseline and reference timepoints are still used, so the result equals the same frame
+  of a full run.
+- **Donor threshold** (ratio modes): pixels whose CFP is not above it are drawn black.
+- dF/F0 accepts one channel of a multi-channel image (*F channel*).
+- RGB inputs are rejected with a clear message.
+- All parameters, including R0/F0 and the normalization settings, are written to the output
+  image's Info.
+
+### Fixed
+- **Background subtraction silently skipped when Subtract Background Plus was not installed.**
+  `IJ.run` only showed "Unrecognized command" and processing continued; the plugin now checks
+  for the command first and stops with an error.
+- **Grayscale output when a LUT was unavailable.** The LUT list hard-coded Fiji-only LUTs
+  (physics, Jet, Thermal, ...); on plain ImageJ the default `physics` did not exist, and the
+  failed load was not detected (the temporary image kept its gray LUT), so the Fire fallback
+  never ran. LUTs are now listed from *Image > Lookup Tables* (`IJ.getLuts()`) and loaded with
+  `LutLoader.getLut()`. Same fix for the list in the legacy macro (`getList("LUTs")`).
+- **Hyperstack dimensions lost**: Z/T are now preserved in the output.
+- **Near-zero donor pixels shown in the maximum colour** when the brightness source was FRET or
+  the average; pixels with CFP <= 0 (or <= the donor threshold) are now black.
+- **Parameter file not writable / shared between users**: settings are stored per user in
+  IJ_Prefs.txt (`imd.*`). IMD_parameters.txt and NIMD_parameters.txt are imported once. The
+  macro and the plugin no longer overwrite each other's keys.
+- Input images are no longer cropped when an ROI is present (multi-channel extraction used the
+  Duplicator, which crops to the ROI bounding box).
+- Exceptions in worker threads are reported instead of being swallowed.
+- LUT bins are now equally wide (the top colour was used only for values exactly at max).
+
+### Changed
+- **Breaking**: macro option keys changed (re-record macros made with v2.x or Normalized IMD).
+- Only the timepoints that are needed are copied and background-subtracted (test mode is
+  faster on long stacks); pixels are converted to float one slice at a time.
+- Two images with several channels are rejected (use the multi-channel input instead); FRET
+  and CFP must also match in width and height.
+- Default ratio range for new users: 1 to 2 (was -1 to 3).
+- `target/` is no longer tracked in git.
+- The .ijm macro is marked as legacy (bug fixes only).
+
 ## [2.0.1] - 2026-06-24
 
 ### Added
@@ -71,10 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Planned Features
 - GUI for real-time parameter preview
-- Support for additional LUTs
+- 2D colour legend (ratio x intensity)
+- 32-bit ratio / relative-change output for quantification
 - Batch processing of multiple image sets
-- ROI-based parameter optimization
-- Export presets for different experimental conditions
 
 ## Notes
 
